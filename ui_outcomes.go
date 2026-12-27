@@ -15,6 +15,19 @@ func runBrief(r Run, fallback string) string {
 	return fallback
 }
 
+// errorLine leads with what the agent said, since the line is often cut short.
+// It is not called the cause: Ralph cannot tell. Details keeps the full error.
+func errorLine(r Run) string {
+	text := strings.Join(strings.Fields(safeText(r.Error)), " ")
+	if r.Result == nil || r.Result.LastOutput == "" {
+		return text
+	}
+	if strings.HasSuffix(text, seeLog) {
+		return "Agent failed. Output: " + r.Result.LastOutput
+	}
+	return text + "; last output: " + r.Result.LastOutput
+}
+
 func runOutcome(r Run) string {
 	if r.External {
 		return "External script log. Managed by its original script."
@@ -22,11 +35,14 @@ func runOutcome(r Run) string {
 	x := r.Result
 	switch r.Status {
 	case "complete":
+		if x != nil && x.Elsewhere != "" {
+			return "Task reported complete, but its worktree is not on its own branch."
+		}
 		if x != nil && x.Changes > 0 {
 			return "Task reported complete, but has uncommitted work."
 		}
 		if x != nil && !x.NoWorktree && x.empty() {
-			return "Task reported complete, but nothing was changed."
+			return "Task reported complete, but no changes were found."
 		}
 		return "Task reported complete. Review the changes before publishing."
 	case "budget reached":
@@ -34,24 +50,19 @@ func runOutcome(r Run) string {
 		case x == nil || x.NoWorktree:
 			return "Iteration limit reached before the agent reported completion."
 		case x.empty():
-			return "Iteration limit reached with nothing changed. Read the output to see why."
+			return "Iteration limit reached with no changes found. Read the output to see why."
 		case x.Ledger == "":
 			return "Iteration limit reached. It left no ledger; review the changes."
 		}
 		return "Iteration limit reached. Review the ledger for remaining work."
 	case "failed", "interrupted", "orphaned", "unreadable":
 		if r.Error != "" {
-			text := strings.Join(strings.Fields(safeText(r.Error)), " ")
-			// One line has no room for both; Details keeps the exit status.
-			if what, last, ok := strings.Cut(text, "; last output: "); ok && last != "none" && strings.Contains(what, ": exit status ") {
-				return "Agent failed: " + last
-			}
-			return text
+			return errorLine(r)
 		}
 		return "Needs attention. Open Details for recovery information."
 	case "stopped", "aborted":
 		if r.Error != "" {
-			return "Stopped. " + strings.Join(strings.Fields(safeText(r.Error)), " ")
+			return "Stopped. " + errorLine(r)
 		}
 		if x != nil && x.NoWorktree {
 			return "Stopped. Its logs are available in Details."

@@ -112,6 +112,7 @@ type model struct {
 	results                                          map[string]runResult
 	inspecting                                       bool
 	launched                                         string
+	reread                                           int
 }
 
 const launchNotice = "Loop launched. You can close this window; Ralph keeps going."
@@ -182,10 +183,11 @@ func (m model) refresh() tea.Cmd {
 	}
 }
 
-// inspect looks at the selected run again, so work the user commits or tidies
-// by hand shows up, and at runs it has not seen yet in small batches.
+// inspect reads the selected run on every refresh, then runs it has not seen yet
+// in small batches, then the others in turn, so work the user commits or tidies
+// by hand shows up. Only a refresh starts it, and only while the board is open.
 func (m *model) inspect() tea.Cmd {
-	if m.demo || m.inspecting {
+	if m.demo || m.inspecting || m.page != board {
 		return nil
 	}
 	var todo []Run
@@ -196,6 +198,14 @@ func (m *model) inspect() tea.Cmd {
 	for _, r := range m.runs {
 		if _, seen := m.results[r.ID]; !seen && r.finished() && r.ID != selected.ID && len(todo) < 8 {
 			todo = append(todo, r)
+		}
+	}
+	for i := 0; i < len(m.runs) && len(todo) < 2; i++ {
+		r := m.runs[(m.reread+i)%len(m.runs)]
+		if r.finished() && r.ID != selected.ID {
+			todo = append(todo, r)
+			m.reread = (m.reread + i + 1) % len(m.runs)
+			break
 		}
 	}
 	if len(todo) == 0 {
@@ -211,21 +221,18 @@ func (m *model) inspect() tea.Cmd {
 	}
 }
 
-func (m *model) attachResults() (unseen bool) {
+func (m *model) attachResults() {
 	for i, r := range m.runs {
 		if !r.finished() {
 			// A run that only looked interrupted is read afresh when it does end.
 			delete(m.results, r.ID)
 			continue
 		}
-		x, seen := m.results[r.ID]
-		unseen = unseen || !seen
 		m.runs[i].Result = nil
-		if seen && !x.Unknown {
+		if x, seen := m.results[r.ID]; seen && !x.Unknown {
 			m.runs[i].Result = &x
 		}
 	}
-	return unseen
 }
 
 func (m model) selectedRun() (Run, bool) {
@@ -563,18 +570,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.logs.GotoBottom()
 			}
 		}
-		return m, m.inspect()
+		cmd = m.inspect()
+		return m, cmd
 	case resultsMsg:
 		m.inspecting = false
 		for id, x := range msg {
 			m.results[id] = x
 		}
-		unseen := m.attachResults()
+		m.attachResults()
 		if r, ok := m.selectedRun(); ok {
 			m.info.SetContent(runDetails(r))
-		}
-		if unseen {
-			return m, m.inspect()
 		}
 		return m, nil
 	case assistantMsg:
@@ -1160,8 +1165,11 @@ func runDetails(r Run) string {
 	if r.External {
 		return safeText("EXISTING SCRIPT\n\nLatest iteration log\n" + r.LogPath + "\n\nLast write " + age(r.Updated) + "\n\nThis script has no worker heartbeat. Ralph cannot determine whether it is running from its logs alone.\n\nStop it through its scripts/ralph/STOP file.")
 	}
-	result, worktree := "", r.Worktree
+	result, worktree, problem := "", r.Worktree, r.Error
 	if x := r.Result; x != nil {
+		if x.LastOutput != "" {
+			problem += "\nLast output: " + x.LastOutput
+		}
 		result = "\nResult    " + r.resultSentence()
 		if x.NoWorktree {
 			worktree = "none"
@@ -1174,5 +1182,5 @@ func runDetails(r Run) string {
 			result += "\nReview    " + strings.ReplaceAll(commands, "\n", "\n          ")
 		}
 	}
-	return safeText("Run       " + r.ID + "\nState     " + r.Status + result + "\nModel     " + r.Model + "\nActive    " + r.ActiveModel + "\nFallback  " + r.FallbackModel + "\nBranch    " + r.Branch + "\nWorktree  " + worktree + "\nLogs      " + r.logPath() + "\n\n" + r.Error + "\n\nPROMPT\n" + r.Prompt)
+	return safeText("Run       " + r.ID + "\nState     " + r.Status + result + "\nModel     " + r.Model + "\nActive    " + r.ActiveModel + "\nFallback  " + r.FallbackModel + "\nBranch    " + r.Branch + "\nWorktree  " + worktree + "\nLogs      " + r.logPath() + "\n\n" + problem + "\n\nPROMPT\n" + r.Prompt)
 }

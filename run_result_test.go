@@ -61,8 +61,8 @@ func TestFinishedRunReportsWhatItLeft(t *testing.T) {
 		"committed":            {agentCommits + agentLedger + agentFinish, 3, 1, 0, true, "1 commit", "Review the changes", false},
 		"complete uncommitted": {agentEdits + agentLedger + agentFinish, 3, 0, 2, true, "uncommitted", "has uncommitted work", true},
 		"complete, both":       {agentCommits + agentEdits + agentFinish, 3, 1, 2, false, "uncommitted", "has uncommitted work", true},
-		"complete, nothing":    {agentLedger + agentFinish, 3, 0, 0, true, "no changes", "nothing was changed", true},
-		"budget, nothing":      {"", 2, 0, 0, false, "no changes", "with nothing changed", false},
+		"complete, nothing":    {agentLedger + agentFinish, 3, 0, 0, true, "no changes", "no changes were found", true},
+		"budget, nothing":      {"", 2, 0, 0, false, "no changes", "with no changes found", false},
 		"budget, ledger":       {agentCommits + agentLedger, 2, 2, 0, true, "2 commits", "Review the ledger", false},
 		"budget, no ledger":    {agentCommits, 1, 1, 0, false, "1 commit", "left no ledger", false},
 	} {
@@ -155,13 +155,59 @@ func TestUnreadableWorktreeIsNeverReportedAsNoChanges(t *testing.T) {
 	}
 }
 
+func TestWorkIsNotHiddenByBranchesOrSettings(t *testing.T) {
+	const commit = "echo a > a; git add a; git -c commit.gpgsign=false commit -qm x; "
+	const submodule = "git init -q sub; cd sub; git config user.name a; git config user.email a@b.invalid; " + commit + "cd ..; " +
+		`printf '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n' > .gitmodules; git add .gitmodules sub 2>/dev/null; ` +
+		"git -c commit.gpgsign=false commit -qm sub; echo dirty >> sub/a; "
+	for name, tc := range map[string]struct{ script, brief, sentence string }{
+		"on another branch":       {"git checkout -qb feat/x; " + commit, "off branch", "on feat/x, not its own branch: 1 commit, 0"},
+		"detached with a commit":  {"git checkout -q --detach; " + commit, "off branch", "on a detached commit, not its own branch: 1 commit, 0"},
+		"detached at its start":   {commit + "git checkout -q --detach HEAD~1; ", "off branch", "1 commit, 0"},
+		"committed and came back": {"git checkout -qb feat/x; " + commit + "git checkout -q codex/ralph-test; ", "no changes", "No commits on its branch"},
+		"untracked files hidden":  {"git config status.showUntrackedFiles no; echo a > a; ", "uncommitted", "1 uncommitted change"},
+		"submodule ignored":       {submodule, "uncommitted", "1 uncommitted change"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withResult(finishedRun(t, tc.script+agentFinish, 1))
+			if r.Result == nil || r.Result.brief() != tc.brief || !strings.Contains(r.resultSentence(), tc.sentence) || !r.needsCare() {
+				t.Fatalf("%+v %q", r.Result, r.resultSentence())
+			}
+			if commands := reviewCommands(r); commands != "" {
+				if out, err := command(context.Background(), t.TempDir(), "sh", "-ec", commands); err != nil || out == "" {
+					t.Fatalf("%s\ngave %v: %q", commands, err, out)
+				}
+			}
+		})
+	}
+}
+
+func TestSlowGitGivesUpInsteadOfHoldingTheBoard(t *testing.T) {
+	r := finishedRun(t, agentFinish, 1)
+	if _, err := command(context.Background(), r.Worktree, "git", "config", "filter.slow.clean", "sleep 8; cat"); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{".gitattributes": "README filter=slow\n", "README": "fixturX\n"} {
+		if err := os.WriteFile(filepath.Join(r.Worktree, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	if x := inspectRun(r); !x.Unknown || time.Since(start) > 6*time.Second {
+		t.Fatalf("after %s: %+v", time.Since(start), x)
+	}
+}
+
 func TestTimeLimitAndFailureSayWhy(t *testing.T) {
-	timeoutUnit = time.Second
+	timeoutUnit = 2 * time.Second
 	t.Cleanup(func() { timeoutUnit = time.Minute })
 
 	r := finishedRun(t, `echo "Running the test suite"; sleep 30; `, 3)
-	if r.Status != "failed" || !strings.Contains(r.Error, "iteration 1 reached its 1 minute time limit and was stopped") || !strings.Contains(r.Error, "Running the test suite") || strings.Contains(r.Error, "exit status") {
+	if r.Status != "failed" || r.Error != "iteration 1 reached its 1-minute time limit and was stopped" {
 		t.Fatalf("%s: %q", r.Status, r.Error)
+	}
+	if got := runOutcome(withResult(r)); got != r.Error+"; last output: Running the test suite" {
+		t.Fatalf("board line: %q", got)
 	}
 	log, _ := os.ReadFile(r.logPath())
 	if !strings.Contains(string(log), "time limit") {
@@ -175,13 +221,20 @@ func TestTimeLimitAndFailureSayWhy(t *testing.T) {
 
 	timeoutUnit = time.Minute
 	r = finishedRun(t, `echo "Error: gave up on test_add" >&2; exit 7; `, 3)
-	if r.Status != "failed" || !strings.Contains(r.Error, "exit status 1; last output: Error: gave up on test_add") || strings.Contains(r.Error, "time limit") {
+	if r.Status != "failed" || r.Error != "iteration 1: exit status 1 (see iteration log)" {
 		t.Fatalf("%s: %q", r.Status, r.Error)
 	}
-	if got := runOutcome(r); got != "Agent failed: Error: gave up on test_add" {
+	if got := runOutcome(withResult(r)); got != "Agent failed. Output: Error: gave up on test_add" {
 		t.Fatalf("board line: %q", got)
 	}
-	if r = finishedRun(t, "exit 7; ", 1); !strings.Contains(r.Error, "last output: none") || runOutcome(r) != r.Error {
+	if d := runDetails(withResult(r)); !strings.Contains(d, r.Error+"\nLast output: Error: gave up on test_add") {
+		t.Fatalf("details: %s", d)
+	}
+	// Agents can print anything, so their output stays out of the run record.
+	if b, _ := os.ReadFile(filepath.Join(r.Dir, "run.json")); strings.Contains(string(b), "gave up") {
+		t.Fatalf("output copied into the record: %s", b)
+	}
+	if r = withResult(finishedRun(t, "exit 7; ", 1)); r.Error == "" || runOutcome(r) != r.Error {
 		t.Fatalf("silent failure: %q, board line %q", r.Error, runOutcome(r))
 	}
 }
@@ -236,6 +289,19 @@ func TestBoardShowsResultsForEveryFinishedLoop(t *testing.T) {
 			t.Fatalf("%s\ngave %v: %s", printed, err, out)
 		}
 	}
+	// A loop tidied by hand is noticed without selecting it.
+	if _, err := command(context.Background(), bad.Worktree, "git", "checkout", "-q", "README"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(bad.Worktree, "untracked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	m.runIndex = 0
+	result, cmd = m.Update(runsMsg{runs: []Run{good, bad}, id: "good"})
+	result, cmd = result.Update(cmd())
+	if got := result.(model).runs[1].Result.brief(); got != "no changes" || cmd != nil {
+		t.Fatalf("stale row %q, or inspection restarted without a refresh (%t)", got, cmd != nil)
+	}
 	// Results are never kept in the run record.
 	b, _ := os.ReadFile(filepath.Join(good.Dir, "run.json"))
 	if strings.Contains(string(b), "Commits") {
@@ -268,7 +334,7 @@ func TestRevivedRunIsReadAgainWhenItEnds(t *testing.T) {
 
 func TestEveryListResultFitsItsRow(t *testing.T) {
 	for _, status := range []string{"complete", "failed", "stopped", "aborted", "interrupted", "budget reached"} {
-		for _, x := range []runResult{{}, {Commits: 1}, {Commits: 12}, {Changes: 3}, {NoWorktree: true}} {
+		for _, x := range []runResult{{}, {Commits: 1}, {Commits: 12}, {Changes: 3}, {Elsewhere: "feat/x"}, {NoWorktree: true}} {
 			m := newModel(Config{}, true)
 			m.runs = []Run{{ID: "x", Status: status, Iteration: 3, Max: 3, Result: &x}}
 			result, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})

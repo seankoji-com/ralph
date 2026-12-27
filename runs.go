@@ -460,14 +460,14 @@ func worker(dir string) (result error) {
 			if timedOut && ctx.Err() == nil {
 				// "Stop later" promised this iteration would finish; it did not.
 				stateMu.Lock()
-				r.Error = redactCredentials(iterationFailure(i, r.Timeout, r.FallbackModel != "", err, true, captured.String()).Error())
+				r.Error = redactCredentials(iterationFailure(i, r.Timeout, r.FallbackModel != "", err, true).Error())
 				stateMu.Unlock()
 				fmt.Println("ralph: stopped:", r.Error)
 			}
 			return save(stopStatus())
 		}
 		if err != nil {
-			return iterationFailure(i, r.Timeout, r.FallbackModel != "", err, timedOut, captured.String())
+			return iterationFailure(i, r.Timeout, r.FallbackModel != "", err, timedOut)
 		}
 		if closeErr != nil {
 			return closeErr

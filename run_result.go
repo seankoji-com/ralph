@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,8 @@ const ledgerName = ".ralph-ledger.md"
 type runResult struct {
 	Commits, Changes int
 	Base, Ledger     string
+	Elsewhere        string // what is checked out, when not the run's own branch
+	LastOutput       string // the agent's last words, when it failed
 	NoWorktree       bool
 	Unknown          bool
 }
@@ -26,11 +29,19 @@ func (r Run) finished() bool {
 	return !r.External && !r.active() && r.Status != "unreadable"
 }
 
-func (x runResult) empty() bool { return x.Commits == 0 && x.Changes == 0 }
+func (x runResult) empty() bool {
+	return x.Commits == 0 && x.Changes == 0 && x.Elsewhere == ""
+}
 
 // inspectRun only reads. A result it cannot establish is reported as unknown,
 // so the board never turns a Git failure into "no changes".
 func inspectRun(r Run) runResult {
+	x := inspectWorktree(r)
+	x.LastOutput = lastOutput(r)
+	return x
+}
+
+func inspectWorktree(r Run) runResult {
 	unknown := runResult{Unknown: true}
 	if r.Worktree == "" {
 		return unknown
@@ -48,6 +59,9 @@ func inspectRun(r Run) runResult {
 		// Neither take the index lock nor start a repository's monitor.
 		cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false"}, args...)...)
 		cmd.Dir = r.Worktree
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
+		// A repository's own filter can outlive Git and hold its output open.
+		cmd.WaitDelay = 100 * time.Millisecond
 		var out, warnings strings.Builder
 		cmd.Stdout, cmd.Stderr = &out, &warnings
 		err := cmd.Run()
@@ -71,15 +85,26 @@ func inspectRun(r Run) runResult {
 		}
 		x.Base = hash
 	}
-	count, err := git("rev-list", "--count", x.Base+"..HEAD", "--")
+	// Agents sometimes move to a branch of their own.
+	own := "refs/heads/" + r.Branch
+	head, err := git("rev-parse", "--symbolic-full-name", "HEAD")
+	if err != nil {
+		return unknown
+	}
+	if head == "HEAD" {
+		x.Elsewhere = "a detached commit"
+	} else if head != own {
+		x.Elsewhere = strings.TrimPrefix(head, "refs/heads/")
+	}
+	count, err := git("rev-list", "--count", "HEAD", own, "--not", x.Base, "--")
 	if err != nil {
 		return unknown
 	}
 	if _, err = fmt.Sscan(count, &x.Commits); err != nil {
 		return unknown
 	}
-	// Ralph's own files are not the user's work.
-	status, err := git("status", "--porcelain", "--", ".", ":(exclude)"+ledgerName, ":(exclude).ralph-complete.json")
+	// Ralph's own files are not the user's work. Settings must not hide any that is.
+	status, err := git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none", "--", ".", ":(exclude)"+ledgerName, ":(exclude).ralph-complete.json")
 	if err != nil {
 		return unknown
 	}
@@ -107,6 +132,8 @@ func (x runResult) brief() string {
 		return "no worktree"
 	case x.Changes > 0:
 		return "uncommitted"
+	case x.Elsewhere != "":
+		return "off branch"
 	case x.Commits > 0:
 		return plural(x.Commits, "commit")
 	}
@@ -120,19 +147,21 @@ func (r Run) resultSentence() string {
 		return "Its worktree has been removed. Check its branch for commits."
 	case x.NoWorktree:
 		return "It ended before its worktree was made, so nothing was changed."
+	case x.Elsewhere != "":
+		return "Its worktree is on " + x.Elsewhere + ", not its own branch: " + plural(x.Commits, "commit") + ", " + plural(x.Changes, "uncommitted change") + "."
 	case x.Commits > 0 && x.Changes > 0:
 		return plural(x.Commits, "commit") + " on its branch, plus " + plural(x.Changes, "uncommitted change") + " only in its worktree."
 	case x.Changes > 0:
-		return "No commits. " + plural(x.Changes, "uncommitted change") + " only in its worktree."
+		return "No commits on its branch. " + plural(x.Changes, "uncommitted change") + " only in its worktree."
 	case x.Commits > 0:
 		return plural(x.Commits, "commit") + " on its branch. No uncommitted work."
 	}
-	return "No commits and no uncommitted work."
+	return "No commits on its branch and no uncommitted work."
 }
 
 // needsCare marks results a status such as "complete" would otherwise hide.
 func (r Run) needsCare() bool {
-	return r.Result != nil && (r.Result.Changes > 0 || (r.Status == "complete" && r.Result.empty()))
+	return r.Result != nil && (r.Result.Changes > 0 || r.Result.Elsewhere != "" || (r.Status == "complete" && r.Result.empty()))
 }
 
 // reviewCommands are printed for the user to copy; Ralph does not run them.
@@ -142,11 +171,14 @@ func reviewCommands(r Run) string {
 		return ""
 	}
 	lines := []string{"cd " + shellQuote(r.Worktree)}
-	if x.Commits > 0 {
-		lines = append(lines, "git log -p "+shellQuote(x.Base[:min(12, len(x.Base))])+"..HEAD")
+	base := shellQuote(x.Base[:min(12, len(x.Base))])
+	if x.Elsewhere != "" {
+		lines = append(lines, "git log -p HEAD "+shellQuote(r.Branch)+" --not "+base)
+	} else if x.Commits > 0 {
+		lines = append(lines, "git log -p "+base+"..HEAD")
 	}
 	if x.Changes > 0 {
-		lines = append(lines, "git status")
+		lines = append(lines, "git status -u --ignore-submodules=none")
 	}
 	return strings.Join(lines, "\n")
 }
@@ -158,24 +190,40 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// iterationFailure says why an iteration ended. Without a fallback model the
-// agent's last diagnostic is the only cause Ralph has; with one, err holds both.
-func iterationFailure(iteration, minutes int, hasFallback bool, err error, timedOut bool, output string) error {
-	what := fmt.Sprintf("iteration %d: ", iteration)
-	if timedOut {
-		what = fmt.Sprintf("iteration %d reached its %s time limit and was stopped", iteration, plural(minutes, "minute"))
-		if hasFallback {
-			return fmt.Errorf("%s: %w", what, err)
-		}
-	} else if hasFallback {
-		return fmt.Errorf("%s%w", what, err)
+const (
+	seeLog    = "(see iteration log)"
+	timeLimit = "time limit and was stopped"
+)
+
+// iterationFailure says why an iteration ended. Agent output stays out of it,
+// and so out of the run record: it can contain anything.
+func iterationFailure(iteration, minutes int, hasFallback bool, err error, timedOut bool) error {
+	if !timedOut {
+		return fmt.Errorf("iteration %d: %w %s", iteration, err, seeLog)
 	}
-	last := lastDiagnostic(output)
-	if last == "" {
-		last = "none"
+	what := fmt.Sprintf("iteration %d reached its %d-minute %s", iteration, minutes, timeLimit)
+	if hasFallback {
+		return fmt.Errorf("%s: %w", what, err) // names both models' errors
 	}
-	if timedOut {
-		return fmt.Errorf("%s; last output: %s", what, last)
+	return errors.New(what)
+}
+
+// lastOutput reads the agent's last diagnostic from the log of the iteration
+// that ended a run. With a fallback model, the run's error already has it.
+func lastOutput(r Run) string {
+	if r.FallbackModel != "" || (!strings.Contains(r.Error, seeLog) && !strings.Contains(r.Error, timeLimit)) {
+		return ""
 	}
-	return fmt.Errorf("%s%w; last output: %s", what, err, last)
+	f, err := os.Open(filepath.Join(r.Dir, fmt.Sprintf("iteration-%02d.log", r.Iteration)))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return ""
+	} else if _, err = f.Seek(max(0, info.Size()-4096), io.SeekStart); err != nil {
+		return ""
+	}
+	tail, _ := io.ReadAll(io.LimitReader(f, 4096))
+	return lastDiagnostic(string(tail))
 }
