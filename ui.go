@@ -53,6 +53,9 @@ type runsMsg struct {
 	runs    []Run
 	log, id string
 }
+
+// resultsMsg carries what finished runs left behind, keyed by run ID.
+type resultsMsg map[string]runResult
 type assistantMsg struct {
 	text     string
 	provider string
@@ -106,7 +109,12 @@ type model struct {
 	cancel                                           context.CancelFunc
 	hover                                            string
 	dragging                                         bool
+	results                                          map[string]runResult
+	inspecting                                       bool
+	launched                                         string
 }
+
+const launchNotice = "Loop launched. You can close this window; Ralph keeps going."
 
 func newModel(c Config, demo bool) model {
 	f := textinput.New()
@@ -138,7 +146,7 @@ func newModel(c Config, demo bool) model {
 	ch.SoftWrap = true
 	info := viewport.New(viewport.WithWidth(60), viewport.WithHeight(15))
 	info.SoftWrap = true
-	m := model{config: c, width: 110, height: 34, filter: f, input: in, logs: l, chat: ch, info: info, spin: s, options: RunOptions{Max: 5, Cooldown: 15, Timeout: 30, Model: c.Model}, following: true, demo: demo}
+	m := model{config: c, width: 110, height: 34, filter: f, input: in, logs: l, chat: ch, info: info, spin: s, options: RunOptions{Max: 5, Cooldown: 15, Timeout: 30, Model: c.Model}, following: true, demo: demo, results: map[string]runResult{}}
 	if demo {
 		m.repos, m.runs = demoData()
 		m.logs.SetContent(demoLog)
@@ -172,6 +180,52 @@ func (m model) refresh() tea.Cmd {
 		}
 		return runsMsg{rs, log, id}
 	}
+}
+
+// inspect looks at the selected run again, so work the user commits or tidies
+// by hand shows up, and at runs it has not seen yet in small batches.
+func (m *model) inspect() tea.Cmd {
+	if m.demo || m.inspecting {
+		return nil
+	}
+	var todo []Run
+	selected, _ := m.selectedRun()
+	if selected.finished() && selected.ID != "" {
+		todo = append(todo, selected)
+	}
+	for _, r := range m.runs {
+		if _, seen := m.results[r.ID]; !seen && r.finished() && r.ID != selected.ID && len(todo) < 8 {
+			todo = append(todo, r)
+		}
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	m.inspecting = true
+	return func() tea.Msg {
+		found := resultsMsg{}
+		for _, r := range todo {
+			found[r.ID] = inspectRun(r)
+		}
+		return found
+	}
+}
+
+func (m *model) attachResults() (unseen bool) {
+	for i, r := range m.runs {
+		if !r.finished() {
+			// A run that only looked interrupted is read afresh when it does end.
+			delete(m.results, r.ID)
+			continue
+		}
+		x, seen := m.results[r.ID]
+		unseen = unseen || !seen
+		m.runs[i].Result = nil
+		if seen && !x.Unknown {
+			m.runs[i].Result = &x
+		}
+	}
+	return unseen
 }
 
 func (m model) selectedRun() (Run, bool) {
@@ -412,7 +466,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		routeToForm := true
 		switch msg.(type) {
-		case tickMsg, spinner.TickMsg, runsMsg, reposMsg, launchedMsg, clonedMsg, noticeMsg, tea.WindowSizeMsg:
+		case tickMsg, spinner.TickMsg, runsMsg, resultsMsg, reposMsg, launchedMsg, clonedMsg, noticeMsg, tea.WindowSizeMsg:
 			routeToForm = false
 		}
 		if routeToForm {
@@ -473,6 +527,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshing = false
 		selected, _ := m.selectedRun()
 		m.runs = msg.runs
+		m.attachResults()
+		for _, r := range m.runs {
+			if r.ID == m.launched && !r.active() {
+				m.launched = ""
+				if m.notice == launchNotice {
+					m.notice = ""
+				}
+			}
+		}
 		found := false
 		for i, r := range m.runs {
 			if r.ID == selected.ID {
@@ -499,6 +562,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.following {
 				m.logs.GotoBottom()
 			}
+		}
+		return m, m.inspect()
+	case resultsMsg:
+		m.inspecting = false
+		for id, x := range msg {
+			m.results[id] = x
+		}
+		unseen := m.attachResults()
+		if r, ok := m.selectedRun(); ok {
+			m.info.SetContent(runDetails(r))
+		}
+		if unseen {
+			return m, m.inspect()
 		}
 		return m, nil
 	case assistantMsg:
@@ -543,7 +619,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.details = false
 		m.resize()
 		m.logs.SetContent("Ralph is setting up the worktree…")
-		m.notice = "Loop launched. You can close this window; Ralph keeps going."
+		m.notice, m.launched = launchNotice, msg.run.ID
 		return m, m.refresh()
 	case clonedMsg:
 		m.busy = false
@@ -959,12 +1035,24 @@ func (m model) boardView() string {
 		if r.active() {
 			indicator = m.spin.View() + " "
 		}
-		rows = append(rows, prefix+title+"\n  "+indicator+statusStyle(r.Status).Render(r.Status)+dim.Render(fmt.Sprintf("  %d/%d", r.Iteration, r.Max))+"\n  "+dim.Render(clip(runBrief(r, progress), leftWidth-4)))
+		// Once a loop ends, what it left matters more than how many passes it took.
+		tally := dim.Render(fmt.Sprintf("  %d/%d", r.Iteration, r.Max))
+		if r.Result != nil {
+			gap := "  "
+			if lipgloss.Width(r.Status+gap+r.Result.brief()) > leftWidth-6 {
+				gap = " "
+			}
+			tally = resultStyle(r).Render(gap + r.Result.brief())
+		}
+		rows = append(rows, prefix+title+"\n  "+indicator+statusStyle(r.Status).Render(r.Status)+tally+"\n  "+dim.Render(clip(runBrief(r, progress), leftWidth-4)))
 	}
 	left := chip(fmt.Sprintf("LOOPS  %02d", len(m.runs)), pink) + "\n\n" + strings.Join(rows, "\n\n")
 	r, _ := m.selectedRun()
 	title := accent.Render(clip(r.Repo.Name, max(24, m.width-55)))
 	meta := statusStyle(r.Status).Render(r.Status) + "  " + meter(r.Iteration, r.Max, 12) + "  " + dim.Render(age(r.Started))
+	if r.finished() {
+		meta = statusStyle(r.Status).Render(r.Status) + "  " + dim.Render(fmt.Sprintf("%d of %d iterations · %s", r.Iteration, r.Max, age(r.Started)))
+	}
 	if r.ActiveModel != "" && r.ActiveModel != r.Model {
 		meta = statusStyle(r.Status).Render(r.Status) + " " + dim.Render(fmt.Sprintf("%d/%d · %s", r.Iteration, r.Max, age(r.Started))) + "  " + lipgloss.NewStyle().Foreground(amber).Render("Fallback · "+safeText(r.ActiveModel))
 	}
@@ -983,10 +1071,18 @@ func (m model) boardView() string {
 	if !r.active() && !m.details {
 		mode = "SAVED OUTPUT"
 	}
-	right := title + "\n" + meta + "\n\n" + chip(mode, mint) + "\n" + view
+	summary := ""
+	if r.finished() {
+		summary = outcomeStyle(r).Render(clip(runOutcome(r), m.logs.Width()))
+	}
+	right := title + "\n" + meta + "\n" + summary + "\n" + chip(mode, mint) + "\n" + view
 	if m.width >= 100 {
 		lineWidth := m.logs.Width()
-		right = title + "\n" + meta + "\n" + lipgloss.NewStyle().Foreground(ink).Render(clip(runBrief(r, "No saved brief"), lineWidth)) + "\n" + statusStyle(r.Status).Render(clip(runOutcome(r), lineWidth)) + "\n\n" + dim.Bold(true).Render(mode) + "\n" + view
+		result := ""
+		if r.Result != nil {
+			result = resultStyle(r).Render(clip(r.resultSentence(), lineWidth))
+		}
+		right = title + "\n" + meta + "\n" + lipgloss.NewStyle().Foreground(ink).Render(clip(runBrief(r, "No saved brief"), lineWidth)) + "\n" + outcomeStyle(r).Render(clip(runOutcome(r), lineWidth)) + "\n" + result + "\n" + dim.Bold(true).Render(mode) + "\n" + view
 	}
 	if m.width < 100 {
 		return panel.Width(m.width-6).Render(strings.Join(rows, "\n")) + "\n" + panel.Width(m.width-6).Render(right)
@@ -1031,7 +1127,7 @@ func (m model) reposView() string {
 func demoData() ([]Repo, []Run) {
 	repos := []Repo{{Name: "seankoji-com/zooma", Description: "A better way to buy and sell cars.", Path: "/demo/zooma"}, {Name: "seankoji-com/ralph", Description: "Small loops. Big ideas.", Path: "/demo/ralph"}, {Name: "seankoji-com/homelab", Description: "A homelab with a little too much ambition.", Path: "/demo/homelab"}, {Name: "seankoji-com/frugalbar", Description: "Keep an eye on what your AI is spending."}}
 	now := time.Now()
-	runs := []Run{{ID: "demo-search", Repo: repos[0], Status: "running", Iteration: 3, Max: 8, Started: now.Add(-12 * time.Minute), Model: "litellm/deepseek-v4.1-flash", Prompt: "Improve search keyboard navigation and test the complete flow.", Worktree: "~/.local/state/ralph/runs/demo-search/worktree", Branch: "codex/ralph-demo-search"}, {ID: "demo-docs", Repo: repos[2], Status: "cooldown", Iteration: 2, Max: 5, Started: now.Add(-25 * time.Minute)}, {ID: "demo-tests", Repo: repos[1], Status: "complete", Iteration: 4, Max: 6, Started: now.Add(-90 * time.Minute)}}
+	runs := []Run{{ID: "demo-search", Repo: repos[0], Status: "running", Iteration: 3, Max: 8, Started: now.Add(-12 * time.Minute), Model: "litellm/deepseek-v4.1-flash", Prompt: "Improve search keyboard navigation and test the complete flow.", Worktree: "~/.local/state/ralph/runs/demo-search/worktree", Branch: "codex/ralph-demo-search"}, {ID: "demo-docs", Repo: repos[2], Status: "cooldown", Iteration: 2, Max: 5, Started: now.Add(-25 * time.Minute)}, {ID: "demo-tests", Repo: repos[1], Status: "complete", Iteration: 4, Max: 6, Started: now.Add(-90 * time.Minute), Result: &runResult{Commits: 4}}}
 	return repos, runs
 }
 
@@ -1064,5 +1160,19 @@ func runDetails(r Run) string {
 	if r.External {
 		return safeText("EXISTING SCRIPT\n\nLatest iteration log\n" + r.LogPath + "\n\nLast write " + age(r.Updated) + "\n\nThis script has no worker heartbeat. Ralph cannot determine whether it is running from its logs alone.\n\nStop it through its scripts/ralph/STOP file.")
 	}
-	return safeText("Run       " + r.ID + "\nState     " + r.Status + "\nModel     " + r.Model + "\nActive    " + r.ActiveModel + "\nFallback  " + r.FallbackModel + "\nBranch    " + r.Branch + "\nWorktree  " + r.Worktree + "\nLogs      " + r.logPath() + "\n\n" + r.Error + "\n\nPROMPT\n" + r.Prompt)
+	result, worktree := "", r.Worktree
+	if x := r.Result; x != nil {
+		result = "\nResult    " + r.resultSentence()
+		if x.NoWorktree {
+			worktree = "none"
+		} else if x.Ledger != "" {
+			result += "\nLedger    " + x.Ledger
+		} else {
+			result += "\nLedger    none"
+		}
+		if commands := reviewCommands(r); commands != "" {
+			result += "\nReview    " + strings.ReplaceAll(commands, "\n", "\n          ")
+		}
+	}
+	return safeText("Run       " + r.ID + "\nState     " + r.Status + result + "\nModel     " + r.Model + "\nActive    " + r.ActiveModel + "\nFallback  " + r.FallbackModel + "\nBranch    " + r.Branch + "\nWorktree  " + worktree + "\nLogs      " + r.logPath() + "\n\n" + r.Error + "\n\nPROMPT\n" + r.Prompt)
 }

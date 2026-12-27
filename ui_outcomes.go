@@ -19,17 +19,43 @@ func runOutcome(r Run) string {
 	if r.External {
 		return "External script log. Managed by its original script."
 	}
+	x := r.Result
 	switch r.Status {
 	case "complete":
+		if x != nil && x.Changes > 0 {
+			return "Task reported complete, but has uncommitted work."
+		}
+		if x != nil && !x.NoWorktree && x.empty() {
+			return "Task reported complete, but nothing was changed."
+		}
 		return "Task reported complete. Review the changes before publishing."
 	case "budget reached":
+		switch {
+		case x == nil || x.NoWorktree:
+			return "Iteration limit reached before the agent reported completion."
+		case x.empty():
+			return "Iteration limit reached with nothing changed. Read the output to see why."
+		case x.Ledger == "":
+			return "Iteration limit reached. It left no ledger; review the changes."
+		}
 		return "Iteration limit reached. Review the ledger for remaining work."
 	case "failed", "interrupted", "orphaned", "unreadable":
 		if r.Error != "" {
-			return strings.Join(strings.Fields(safeText(r.Error)), " ")
+			text := strings.Join(strings.Fields(safeText(r.Error)), " ")
+			// One line has no room for both; Details keeps the exit status.
+			if what, last, ok := strings.Cut(text, "; last output: "); ok && last != "none" && strings.Contains(what, ": exit status ") {
+				return "Agent failed: " + last
+			}
+			return text
 		}
 		return "Needs attention. Open Details for recovery information."
 	case "stopped", "aborted":
+		if r.Error != "" {
+			return "Stopped. " + strings.Join(strings.Fields(safeText(r.Error)), " ")
+		}
+		if x != nil && x.NoWorktree {
+			return "Stopped. Its logs are available in Details."
+		}
 		return "Stopped. Your worktree and logs are available in Details."
 	case "cooldown":
 		return "Resting before the next iteration."
@@ -42,6 +68,21 @@ func runOutcome(r Run) string {
 	default:
 		return "Working in its own worktree. You can leave Ralph open or quit."
 	}
+}
+
+// Amber marks a finished loop whose work still needs the user's attention.
+func outcomeStyle(r Run) lipgloss.Style {
+	if r.Status == "complete" && r.needsCare() {
+		return lipgloss.NewStyle().Foreground(amber)
+	}
+	return statusStyle(r.Status)
+}
+
+func resultStyle(r Run) lipgloss.Style {
+	if r.needsCare() {
+		return lipgloss.NewStyle().Foreground(amber)
+	}
+	return dim
 }
 
 func (m model) deleteLayout(base stationLayout) stationLayout {
