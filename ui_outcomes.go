@@ -19,13 +19,13 @@ func runBrief(r Run, fallback string) string {
 // It is not called the cause: Ralph cannot tell. Details keeps the full error.
 func errorLine(r Run) string {
 	text := strings.Join(strings.Fields(safeText(r.Error)), " ")
-	if r.Result == nil || r.Result.LastOutput == "" {
+	if r.LastOutput == "" {
 		return text
 	}
 	if strings.HasSuffix(text, seeLog) {
-		return "Agent failed. Output: " + r.Result.LastOutput
+		return "Agent failed. Output: " + r.LastOutput
 	}
-	return text + "; last output: " + r.Result.LastOutput
+	return text + "; last output: " + r.LastOutput
 }
 
 func runOutcome(r Run) string {
@@ -49,6 +49,8 @@ func runOutcome(r Run) string {
 		switch {
 		case x == nil || x.NoWorktree:
 			return "Iteration limit reached before the agent reported completion."
+		case x.Elsewhere != "":
+			return "Iteration limit reached. Its worktree is not on its own branch."
 		case x.empty():
 			return "Iteration limit reached with no changes found. Read the output to see why."
 		case x.Ledger == "":

@@ -228,8 +228,9 @@ func (m *model) attachResults() {
 			delete(m.results, r.ID)
 			continue
 		}
-		m.runs[i].Result = nil
-		if x, seen := m.results[r.ID]; seen && !x.Unknown {
+		x, seen := m.results[r.ID]
+		m.runs[i].Result, m.runs[i].LastOutput = nil, x.LastOutput
+		if seen && !x.Unknown {
 			m.runs[i].Result = &x
 		}
 	}
@@ -1166,10 +1167,10 @@ func runDetails(r Run) string {
 		return safeText("EXISTING SCRIPT\n\nLatest iteration log\n" + r.LogPath + "\n\nLast write " + age(r.Updated) + "\n\nThis script has no worker heartbeat. Ralph cannot determine whether it is running from its logs alone.\n\nStop it through its scripts/ralph/STOP file.")
 	}
 	result, worktree, problem := "", r.Worktree, r.Error
+	if r.LastOutput != "" {
+		problem += "\nLast output: " + r.LastOutput
+	}
 	if x := r.Result; x != nil {
-		if x.LastOutput != "" {
-			problem += "\nLast output: " + x.LastOutput
-		}
 		result = "\nResult    " + r.resultSentence()
 		if x.NoWorktree {
 			worktree = "none"

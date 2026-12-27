@@ -42,11 +42,9 @@ func finishedRun(t *testing.T, script string, max int) Run {
 }
 
 func withResult(r Run) Run {
-	x := inspectRun(r)
-	if !x.Unknown {
-		r.Result = &x
-	}
-	return r
+	m := model{runs: []Run{r}, results: map[string]runResult{r.ID: inspectRun(r)}}
+	m.attachResults()
+	return m.runs[0]
 }
 
 func TestFinishedRunReportsWhatItLeft(t *testing.T) {
@@ -174,7 +172,7 @@ func TestWorkIsNotHiddenByBranchesOrSettings(t *testing.T) {
 				t.Fatalf("%+v %q", r.Result, r.resultSentence())
 			}
 			if commands := reviewCommands(r); commands != "" {
-				if out, err := command(context.Background(), t.TempDir(), "sh", "-ec", commands); err != nil || out == "" {
+				if out, err := command(context.Background(), t.TempDir(), "sh", "-ec", commands); err != nil || out == "" || (name == "untracked files hidden" && !strings.Contains(out, "Untracked files")) {
 					t.Fatalf("%s\ngave %v: %q", commands, err, out)
 				}
 			}
@@ -183,8 +181,9 @@ func TestWorkIsNotHiddenByBranchesOrSettings(t *testing.T) {
 }
 
 func TestSlowGitGivesUpInsteadOfHoldingTheBoard(t *testing.T) {
+	survived := filepath.Join(t.TempDir(), "survived")
 	r := finishedRun(t, agentFinish, 1)
-	if _, err := command(context.Background(), r.Worktree, "git", "config", "filter.slow.clean", "sleep 8; cat"); err != nil {
+	if _, err := command(context.Background(), r.Worktree, "git", "config", "filter.slow.clean", "sleep 8; echo > '"+survived+"'; cat"); err != nil {
 		t.Fatal(err)
 	}
 	for name, text := range map[string]string{".gitattributes": "README filter=slow\n", "README": "fixturX\n"} {
@@ -195,6 +194,10 @@ func TestSlowGitGivesUpInsteadOfHoldingTheBoard(t *testing.T) {
 	start := time.Now()
 	if x := inspectRun(r); !x.Unknown || time.Since(start) > 6*time.Second {
 		t.Fatalf("after %s: %+v", time.Since(start), x)
+	}
+	time.Sleep(time.Until(start.Add(9 * time.Second)))
+	if _, err := os.Stat(survived); err == nil {
+		t.Fatal("the repository's filter was left running")
 	}
 }
 
@@ -229,6 +232,12 @@ func TestTimeLimitAndFailureSayWhy(t *testing.T) {
 	}
 	if d := runDetails(withResult(r)); !strings.Contains(d, r.Error+"\nLast output: Error: gave up on test_add") {
 		t.Fatalf("details: %s", d)
+	}
+	// What the agent said does not depend on Git.
+	broken := r
+	broken.Branch = "renamed-by-the-agent"
+	if broken = withResult(broken); broken.Result != nil || runOutcome(broken) != "Agent failed. Output: Error: gave up on test_add" {
+		t.Fatalf("board line without Git: %q", runOutcome(broken))
 	}
 	// Agents can print anything, so their output stays out of the run record.
 	if b, _ := os.ReadFile(filepath.Join(r.Dir, "run.json")); strings.Contains(string(b), "gave up") {
@@ -301,6 +310,10 @@ func TestBoardShowsResultsForEveryFinishedLoop(t *testing.T) {
 	result, cmd = result.Update(cmd())
 	if got := result.(model).runs[1].Result.brief(); got != "no changes" || cmd != nil {
 		t.Fatalf("stale row %q, or inspection restarted without a refresh (%t)", got, cmd != nil)
+	}
+	m = result.(model)
+	if m.page = workshop; m.inspect() != nil {
+		t.Fatal("worktrees read while the board is closed")
 	}
 	// Results are never kept in the run record.
 	b, _ := os.ReadFile(filepath.Join(good.Dir, "run.json"))

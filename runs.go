@@ -46,7 +46,8 @@ type Run struct {
 	External       bool      `json:"-"`
 	LogPath        string    `json:"-"`
 	// Result is filled in by the board; nil means not known (yet).
-	Result *runResult `json:"-"`
+	Result     *runResult `json:"-"`
+	LastOutput string     `json:"-"`
 }
 
 func (r Run) active() bool {

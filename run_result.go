@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -60,7 +61,10 @@ func inspectWorktree(r Run) runResult {
 		cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false"}, args...)...)
 		cmd.Dir = r.Worktree
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
-		// A repository's own filter can outlive Git and hold its output open.
+		// Take a repository's own filters down with Git, or they pile up and hold
+		// its output open.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		cmd.WaitDelay = 100 * time.Millisecond
 		var out, warnings strings.Builder
 		cmd.Stdout, cmd.Stderr = &out, &warnings
@@ -195,8 +199,9 @@ const (
 	timeLimit = "time limit and was stopped"
 )
 
-// iterationFailure says why an iteration ended. Agent output stays out of it,
-// and so out of the run record: it can contain anything.
+// iterationFailure says why an iteration ended. It is saved in the run record, so
+// it adds no agent output, which can contain anything. With a fallback model, err
+// already quotes each model's last diagnostic.
 func iterationFailure(iteration, minutes int, hasFallback bool, err error, timedOut bool) error {
 	if !timedOut {
 		return fmt.Errorf("iteration %d: %w %s", iteration, err, seeLog)
