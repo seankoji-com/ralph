@@ -38,12 +38,16 @@ type Run struct {
 	PID            int       `json:"pid"`
 	Worktree       string    `json:"worktree"`
 	Branch         string    `json:"branch"`
+	Base           string    `json:"base,omitempty"`
 	Error          string    `json:"error,omitempty"`
 	StopRequested  bool      `json:"stop_requested,omitempty"`
 	AbortRequested bool      `json:"abort_requested,omitempty"`
 	Dir            string    `json:"-"`
 	External       bool      `json:"-"`
 	LogPath        string    `json:"-"`
+	// Result is filled in by the board; nil means not known (yet).
+	Result     *runResult `json:"-"`
+	LastOutput string     `json:"-"`
 }
 
 func (r Run) active() bool {
@@ -367,6 +371,13 @@ func worker(dir string) (result error) {
 		return err
 	}
 	fmt.Printf("ralph: worktree %s\n", r.Worktree)
+	start, err := command(setupCtx, r.Worktree, "git", "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	stateMu.Lock()
+	r.Base = start
+	stateMu.Unlock()
 	requiredEnv := runnerEnvNames()
 	for i := 1; i <= r.Max; i++ {
 		if stopped() {
@@ -397,11 +408,17 @@ func worker(dir string) (result error) {
 		if err != nil {
 			return err
 		}
-		iterationCtx, iterationCancel := context.WithTimeout(ctx, time.Duration(r.Timeout)*time.Minute)
+		iterationCtx, iterationCancel := context.WithTimeout(ctx, time.Duration(r.Timeout)*timeoutUnit)
 		var captured diagnosticTail
 		output := &redactingWriter{dst: io.MultiWriter(os.Stdout, f, &captured)}
 		env := append(agentEnv(os.Environ(), requiredEnv), "RALPH_COMPLETION_TOKEN="+token, fmt.Sprintf("RALPH_ITERATION=%d", i))
-		err = runGuarded(iterationCtx, dir, r.Worktree, runnerArgs(r.Runner, r.Model, prompt), env, output, &abortRequested)
+		timedOut := false
+		attempt := func(model string) error {
+			err := runGuarded(iterationCtx, dir, r.Worktree, runnerArgs(r.Runner, model, prompt), env, output, &abortRequested)
+			timedOut = err != nil && errors.Is(iterationCtx.Err(), context.DeadlineExceeded)
+			return err
+		}
+		err = attempt(r.Model)
 		if err != nil {
 			if flushErr := output.Flush(); flushErr != nil {
 				iterationCancel()
@@ -409,7 +426,7 @@ func worker(dir string) (result error) {
 				return flushErr
 			}
 			primaryErr := fmt.Errorf("%s: %w; %s", r.Model, err, lastDiagnostic(captured.String()))
-			if canRetryProvider(iterationCtx, r.Model, r.FallbackModel, err, captured.String()) && retryBudgetAvailable(iterationCtx, time.Duration(r.Timeout)*time.Minute) && !stopped() {
+			if canRetryProvider(iterationCtx, r.Model, r.FallbackModel, err, captured.String()) && retryBudgetAvailable(iterationCtx, time.Duration(r.Timeout)*timeoutUnit) && !stopped() {
 				stateMu.Lock()
 				r.ActiveModel = r.FallbackModel
 				stateMu.Unlock()
@@ -425,7 +442,7 @@ func worker(dir string) (result error) {
 						// A failed primary must not leave a completion signal for its retry.
 						err = os.Remove(completionPath)
 						if err == nil || os.IsNotExist(err) {
-							err = runGuarded(iterationCtx, dir, r.Worktree, runnerArgs(r.Runner, r.FallbackModel, prompt), env, output, &abortRequested)
+							err = attempt(r.FallbackModel)
 						}
 					}
 					if err != nil {
@@ -441,10 +458,17 @@ func worker(dir string) (result error) {
 		flushErr := output.Flush()
 		closeErr := f.Close()
 		if stopped() && (err != nil || ctx.Err() != nil) {
+			if timedOut && ctx.Err() == nil {
+				// "Stop later" promised this iteration would finish; it did not.
+				stateMu.Lock()
+				r.Error = redactCredentials(iterationFailure(i, r.Timeout, r.FallbackModel != "", err, true).Error())
+				stateMu.Unlock()
+				fmt.Println("ralph: stopped:", r.Error)
+			}
 			return save(stopStatus())
 		}
 		if err != nil {
-			return fmt.Errorf("iteration %d: %w (see iteration log)", i, err)
+			return iterationFailure(i, r.Timeout, r.FallbackModel != "", err, timedOut)
 		}
 		if closeErr != nil {
 			return closeErr
@@ -479,12 +503,19 @@ func worker(dir string) (result error) {
 			}
 		}
 	}
-	fmt.Println("\nralph: iteration budget reached; review the ledger before continuing.")
+	advice := "it left no ledger; review the output before continuing."
+	if _, err := os.Lstat(filepath.Join(r.Worktree, ledgerName)); err == nil {
+		advice = "review the ledger before continuing."
+	}
+	fmt.Println("\nralph: iteration budget reached;", advice)
 	return save("budget reached")
 }
 
 // beforeFallback lets tests land a stop request after the retry decision.
 var beforeFallback = func() {}
+
+// timeoutUnit lets tests reach an iteration's time limit quickly.
+var timeoutUnit = time.Minute
 
 func runnerArgs(runner, model, prompt string) []string {
 	return []string{runner, "run", "--standalone", "--auto", "--model", model, "--", prompt}
